@@ -11,22 +11,18 @@ afterEach(() => {
 });
 
 describe("Side Panel UI integration", () => {
-  it("keeps manual mode override active across clicks and renders micro-cue + code", async () => {
+  it("keeps manual mode override active, generates cue + code, and runs Follow-Up + History", async () => {
     render(<App />);
 
-    // Wait for initial mount
     const codingBtn = await screen.findByRole("button", { name: "Coding" });
     fireEvent.click(codingBtn);
     expect(codingBtn.className).toContain("active");
 
-    // Toggle CODE on
     const codeToggle = screen.getByRole("button", { name: /CODE/i });
     fireEvent.click(codeToggle);
     expect(codeToggle.className).toContain("code-active");
-    // Ensure Coding mode did NOT get reset back to Auto
     expect(codingBtn.className).toContain("active");
 
-    // Click a quick prompt to generate a cue
     const quickBtn = screen.getByText(/Two sum with duplicate values/i);
     fireEvent.click(quickBtn);
 
@@ -35,6 +31,18 @@ describe("Side Panel UI integration", () => {
       expect(screen.getByText(/Say First:/i)).toBeTruthy();
       expect(screen.getByText(/def solve/i)).toBeTruthy();
     });
+
+    // Test Follow-Up Traps button
+    const followUpBtn = screen.getByRole("button", { name: /Follow-Up Traps/i });
+    fireEvent.click(followUpBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/Probe 1:/i)).toBeTruthy();
+    });
+
+    // Test History drawer
+    const historyBtn = screen.getByRole("button", { name: "Toggle History" });
+    fireEvent.click(historyBtn);
+    expect(screen.getByText(/Recent Cues \(/i)).toBeTruthy();
   });
 
   it("opens quick settings drawer and saves candidate context", async () => {

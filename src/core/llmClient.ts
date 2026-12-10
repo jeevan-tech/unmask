@@ -6,6 +6,7 @@ import {
 import type {
   CandidateContext,
   CueResponse,
+  CueVariant,
   ProviderConfig,
   ResolvedMode,
 } from "./types";
@@ -20,10 +21,23 @@ function buildDemoCue(
   question: string,
   mode: ResolvedMode,
   candidate: CandidateContext,
-  includeCode: boolean
+  includeCode: boolean,
+  variant: CueVariant
 ): string {
   const topProject = extractFirstProjectName(candidate.topProjects);
   const qLower = question.toLowerCase();
+
+  if (variant === "followup") {
+    return `- **Probe 1:** Failure isolation -> show idempotency key + dead-letter queue.
+- **Probe 2:** Scale bottleneck -> shard hot keys with jitter.
+- **Probe 3:** Real metric -> cite ${topProject} (<2s MTTR).`;
+  }
+
+  if (variant === "simpler") {
+    return `- **Say First:** Clarify constraints and scale.
+- **Core Move:** Hash lookup or async queue.
+- **Watch Out:** Guard duplicates and edges.`;
+  }
 
   if (mode === "CODING") {
     const code = includeCode
@@ -61,15 +75,79 @@ function buildDemoCue(
 - **Trap Alert:** Expect probe on false-positive verification.`;
 }
 
-async function callGemini(
+export async function readSseStream(
+  response: Response,
+  onChunk: (deltaText: string) => void,
+  extractDelta: (jsonPayload: unknown) => string
+): Promise<string> {
+  if (!response.body) {
+    throw new Error("Streaming response body missing.");
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let accumulated = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const dataStr = trimmed.slice(5).trim();
+      if (!dataStr || dataStr === "[DONE]") continue;
+      try {
+        const parsed = JSON.parse(dataStr) as unknown;
+        const delta = extractDelta(parsed);
+        if (delta) {
+          accumulated += delta;
+          onChunk(accumulated);
+        }
+      } catch {
+        // ignore partial or non-json SSE keepalive frames
+      }
+    }
+  }
+
+  return accumulated;
+}
+
+function buildCueSnapshot(
+  rawText: string,
+  mode: ResolvedMode,
+  providerUsed: ProviderConfig["provider"],
+  startedAt: number,
+  streaming: boolean
+): CueResponse {
+  const parsed = parseCueResponse(rawText);
+  return {
+    mode,
+    bullets: parsed.bullets,
+    rawText: parsed.proseText,
+    codeBlock: parsed.codeBlock,
+    wordCount: countWords(parsed.proseText),
+    latencyMs: Math.max(1, Math.round(performance.now() - startedAt)),
+    providerUsed,
+    streaming,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+async function callGeminiStreaming(
   systemPrompt: string,
   question: string,
-  config: ProviderConfig
+  config: ProviderConfig,
+  onRawUpdate: (raw: string) => void
 ): Promise<string> {
   const model = config.model || "gemini-2.5-flash";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
-  )}:generateContent?key=${encodeURIComponent(config.apiKey.trim())}`;
+  )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(config.apiKey.trim())}`;
 
   const res = await fetch(url, {
     method: "POST",
@@ -79,7 +157,7 @@ async function callGemini(
       contents: [{ role: "user", parts: [{ text: question }] }],
       generationConfig: {
         temperature: 0.2,
-        maxOutputTokens: 280,
+        maxOutputTokens: 320,
       },
     }),
   });
@@ -89,18 +167,22 @@ async function callGemini(
     throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 160)}`);
   }
 
-  const data = (await res.json()) as {
-    candidates?: { content?: { parts?: { text?: string }[] } }[];
-  };
-  const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) throw new Error("Gemini returned empty response.");
-  return text;
+  const full = await readSseStream(res, onRawUpdate, (payload) => {
+    const p = payload as {
+      candidates?: { content?: { parts?: { text?: string }[] } }[];
+    };
+    return p.candidates?.[0]?.content?.parts?.[0]?.text || "";
+  });
+
+  if (!full) throw new Error("Gemini returned empty stream.");
+  return full;
 }
 
-async function callOpenAiCompatible(
+async function callOpenAiCompatibleStreaming(
   systemPrompt: string,
   question: string,
-  config: ProviderConfig
+  config: ProviderConfig,
+  onRawUpdate: (raw: string) => void
 ): Promise<string> {
   const baseUrl =
     config.customBaseUrl?.trim().replace(/\/+$/, "") ||
@@ -120,7 +202,8 @@ async function callOpenAiCompatible(
     body: JSON.stringify({
       model: config.model || defaultModel,
       temperature: 0.2,
-      max_tokens: 280,
+      max_tokens: 320,
+      stream: true,
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: question },
@@ -133,12 +216,15 @@ async function callOpenAiCompatible(
     throw new Error(`${config.provider} HTTP ${res.status}: ${errText.slice(0, 160)}`);
   }
 
-  const data = (await res.json()) as {
-    choices?: { message?: { content?: string } }[];
-  };
-  const text = data.choices?.[0]?.message?.content;
-  if (!text) throw new Error("Provider returned empty completion.");
-  return text;
+  const full = await readSseStream(res, onRawUpdate, (payload) => {
+    const p = payload as {
+      choices?: { delta?: { content?: string }; message?: { content?: string } }[];
+    };
+    return p.choices?.[0]?.delta?.content || p.choices?.[0]?.message?.content || "";
+  });
+
+  if (!full) throw new Error("Provider returned empty completion.");
+  return full;
 }
 
 export async function generateInterviewCue(params: {
@@ -147,34 +233,42 @@ export async function generateInterviewCue(params: {
   candidate: CandidateContext;
   provider: ProviderConfig;
   includeCode?: boolean;
+  variant?: CueVariant;
+  onPartial?: (partialCue: CueResponse) => void;
 }): Promise<CueResponse> {
-  const { question, mode, candidate, provider, includeCode = false } = params;
+  const {
+    question,
+    mode,
+    candidate,
+    provider,
+    includeCode = false,
+    variant = "standard",
+    onPartial,
+  } = params;
   const started = performance.now();
-  const systemPrompt = buildSystemPrompt(mode, candidate, includeCode);
+  const systemPrompt = buildSystemPrompt(mode, candidate, includeCode, variant);
 
   let rawOutput: string;
   let providerUsed = provider.provider;
 
+  const emitPartial = (accumulatedRaw: string) => {
+    if (!onPartial) return;
+    onPartial(buildCueSnapshot(accumulatedRaw, mode, providerUsed, started, true));
+  };
+
   if (provider.provider === "demo" || !provider.apiKey.trim()) {
     providerUsed = "demo";
-    rawOutput = buildDemoCue(question, mode, candidate, includeCode);
+    rawOutput = buildDemoCue(question, mode, candidate, includeCode, variant);
   } else if (provider.provider === "gemini") {
-    rawOutput = await callGemini(systemPrompt, question, provider);
+    rawOutput = await callGeminiStreaming(systemPrompt, question, provider, emitPartial);
   } else {
-    rawOutput = await callOpenAiCompatible(systemPrompt, question, provider);
+    rawOutput = await callOpenAiCompatibleStreaming(
+      systemPrompt,
+      question,
+      provider,
+      emitPartial
+    );
   }
 
-  const parsed = parseCueResponse(rawOutput);
-  const latencyMs = Math.round(performance.now() - started);
-
-  return {
-    mode,
-    bullets: parsed.bullets,
-    rawText: parsed.proseText,
-    codeBlock: parsed.codeBlock,
-    wordCount: countWords(parsed.proseText),
-    latencyMs,
-    providerUsed,
-    timestamp: new Date().toISOString(),
-  };
+  return buildCueSnapshot(rawOutput, mode, providerUsed, started, false);
 }

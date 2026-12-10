@@ -1,7 +1,8 @@
-import type { ExtensionSettings } from "./types";
+import type { CueHistoryItem, ExtensionSettings } from "./types";
 
 const STORAGE_KEY = "aegis_interview_copilot_settings_v1";
 const PENDING_QUESTION_KEY = "aegis_pending_question_v1";
+const HISTORY_KEY = "aegis_interview_copilot_history_v1";
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   preferredMode: "AUTO",
@@ -64,6 +65,31 @@ export async function saveSettings(settings: ExtensionSettings): Promise<void> {
     await chrome.storage.local.set({ [STORAGE_KEY]: settings });
   } else if (typeof localStorage !== "undefined") {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  }
+}
+
+export async function loadHistory(): Promise<CueHistoryItem[]> {
+  if (hasChromeStorage()) {
+    const res = await chrome.storage.local.get(HISTORY_KEY);
+    return (res[HISTORY_KEY] as CueHistoryItem[] | undefined) || [];
+  }
+  if (typeof localStorage !== "undefined") {
+    try {
+      const raw = localStorage.getItem(HISTORY_KEY);
+      return raw ? (JSON.parse(raw) as CueHistoryItem[]) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+export async function saveHistory(items: CueHistoryItem[]): Promise<void> {
+  const trimmed = items.slice(0, 10);
+  if (hasChromeStorage()) {
+    await chrome.storage.local.set({ [HISTORY_KEY]: trimmed });
+  } else if (typeof localStorage !== "undefined") {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(trimmed));
   }
 }
 

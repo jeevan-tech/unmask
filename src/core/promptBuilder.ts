@@ -1,4 +1,9 @@
-import type { CandidateContext, CueBullet, ResolvedMode } from "./types";
+import type {
+  CandidateContext,
+  CueBullet,
+  CueVariant,
+  ResolvedMode,
+} from "./types";
 
 export const BANNED_BUZZWORDS = [
   "delve",
@@ -45,11 +50,19 @@ Format strictly as:
 export function buildSystemPrompt(
   mode: ResolvedMode,
   candidate: CandidateContext,
-  includeCode: boolean
+  includeCode: boolean,
+  variant: CueVariant = "standard"
 ): string {
   const codeRule = includeCode
     ? "After the 4 bullets, output ONE minimal, optimal, comment-free fenced code block."
     : "Do NOT output raw code unless asked.";
+
+  const variantRule =
+    variant === "followup"
+      ? `VARIANT OVERRIDE (FOLLOW-UP PROBE): Predict the 3 toughest interviewer follow-up probes on this topic and give 1 punchy counter-cue each using "- **Probe X:** ".`
+      : variant === "simpler"
+        ? `VARIANT OVERRIDE (ULTRA-COMPACT): Limit to 3 bullets, <= 24 words total, ultra-simple spoken triggers.`
+        : MODE_INSTRUCTIONS[mode];
 
   return `You are an ultra-low-latency technical interview copilot for a ${candidate.roleTitle || "Senior Engineering Leader"}.
 Output glanceable micro-cues readable in <1.5 seconds while keeping webcam eye contact.
@@ -61,7 +74,7 @@ STRICT CONSTRAINTS:
 4. BOLD ANCHORS FIRST: Every bullet MUST start with "- **Two Words:** ".
 5. GROUNDING: Only cite projects/metrics from CANDIDATE CONTEXT. Never fabricate numbers.
 
-${MODE_INSTRUCTIONS[mode]}
+${variantRule}
 
 CANDIDATE CONTEXT:
 Role: ${candidate.roleTitle}
@@ -91,9 +104,10 @@ export function parseCueResponse(raw: string): {
   codeBlock?: string;
   proseText: string;
 } {
-  const codeMatch = raw.match(/```(?:\w+)?\n([\s\S]*?)```/);
+  const codeMatch = raw.match(/```(?:\w+)?\n([\s\S]*?)(?:```|$)/);
   const codeBlock = codeMatch ? codeMatch[1].trim() : undefined;
-  const proseText = stripBannedBuzzwords(raw.replace(/```[\s\S]*?```/g, "").trim());
+  const proseRaw = raw.replace(/```(?:\w+)?\n[\s\S]*?(?:```|$)/g, "").trim();
+  const proseText = stripBannedBuzzwords(proseRaw);
 
   const bullets: CueBullet[] = [];
   for (const line of proseText.split("\n")) {

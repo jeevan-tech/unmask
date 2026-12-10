@@ -3,7 +3,7 @@
   "name": "Aegis Interview Copilot",
   "version": "1.0.0",
   "description": "Ultra-low-latency Chrome Side Panel interview preparation & real-time technical micro-cue copilot grounded in your resume.",
-  "permissions": ["sidePanel", "storage", "contextMenus"],
+  "permissions": ["sidePanel", "storage", "contextMenus", "activeTab", "scripting"],
   "host_permissions": [
     "https://generativelanguage.googleapis.com/*",
     "https://api.openai.com/*",

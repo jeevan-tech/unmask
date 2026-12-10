@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { generateInterviewCue } from "../src/core/llmClient";
 import { resolveInterviewMode } from "../src/core/modeRouter";
 import {
@@ -8,6 +8,22 @@ import {
   stripBannedBuzzwords,
 } from "../src/core/promptBuilder";
 import { DEFAULT_SETTINGS } from "../src/core/storage";
+
+function makeSseResponse(events: string[]): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const line of events) {
+        controller.enqueue(encoder.encode(line));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream" },
+  });
+}
 
 describe("modeRouter", () => {
   it("routes coding, system design, devops, and behavioral questions accurately", () => {
@@ -23,14 +39,13 @@ describe("modeRouter", () => {
 });
 
 describe("promptBuilder & formatting", () => {
-  it("strips banned buzzwords and parses bold 2-word anchors", () => {
+  it("strips banned buzzwords and parses bold, numbered, and streaming code blocks", () => {
     const raw = `
-- **Say First:** Ask if duplicates exist.
+1. **Say First:** Ask if duplicates exist.
 - **Key Tradeoff:** Moreover, it is crucial to use a hash map.
 \`\`\`python
 def f(x):
     return x
-\`\`\`
 `;
     const parsed = parseCueResponse(raw);
     expect(parsed.bullets.length).toBe(2);
@@ -41,10 +56,10 @@ def f(x):
     expect(countWords(parsed.proseText)).toBeLessThanOrEqual(45);
   });
 
-  it("embeds candidate context into the system prompt", () => {
-    const prompt = buildSystemPrompt("BEHAVIORAL", DEFAULT_SETTINGS.candidate, false);
+  it("embeds candidate context and variant instructions into system prompt", () => {
+    const prompt = buildSystemPrompt("BEHAVIORAL", DEFAULT_SETTINGS.candidate, false, "followup");
     expect(prompt).toContain("AegisOS Sentinel");
-    expect(prompt).toContain("MAX 45 WORDS TOTAL");
+    expect(prompt).toContain("FOLLOW-UP PROBE");
   });
 
   it("stripBannedBuzzwords removes all banned words", () => {
@@ -53,8 +68,8 @@ def f(x):
   });
 });
 
-describe("llmClient demo mode", () => {
-  it("returns <=45 word micro-cues across all 4 modes and supports CODE toggle", async () => {
+describe("llmClient demo & SSE streaming", () => {
+  it("returns <=45 word micro-cues across all 4 modes, variants, and CODE toggle", async () => {
     const questions: [string, "CODING" | "SYSTEM_DESIGN" | "DEVOPS" | "BEHAVIORAL"][] = [
       ["Solve two sum with array", "CODING"],
       ["Design global notification service at 100k QPS", "SYSTEM_DESIGN"],
@@ -76,6 +91,90 @@ describe("llmClient demo mode", () => {
       if (expectedMode === "CODING") {
         expect(cue.codeBlock).toContain("def solve");
       }
+    }
+
+    const followUp = await generateInterviewCue({
+      question: "Design rate limiter",
+      mode: "SYSTEM_DESIGN",
+      candidate: DEFAULT_SETTINGS.candidate,
+      provider: DEFAULT_SETTINGS.provider,
+      variant: "followup",
+    });
+    expect(followUp.bullets.length).toBe(3);
+    expect(followUp.wordCount).toBeLessThanOrEqual(45);
+
+    const simpler = await generateInterviewCue({
+      question: "Design rate limiter",
+      mode: "SYSTEM_DESIGN",
+      candidate: DEFAULT_SETTINGS.candidate,
+      provider: DEFAULT_SETTINGS.provider,
+      variant: "simpler",
+    });
+    expect(simpler.wordCount).toBeLessThanOrEqual(24);
+  });
+
+  it("streams Gemini SSE chunks progressively via onPartial", async () => {
+    const mockFetch = vi.fn().mockResolvedValue(
+      makeSseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"- **Say First:** Ask QPS?\\n"}]}}]}\n\n',
+        'data: {"candidates":[{"content":{"parts":[{"text":"- **Core Stack:** Kafka -> Postgres"}]}}]}\n\n',
+      ])
+    );
+    vi.stubGlobal("fetch", mockFetch);
+
+    const partials: number[] = [];
+    try {
+      const res = await generateInterviewCue({
+        question: "Design ledger",
+        mode: "SYSTEM_DESIGN",
+        candidate: DEFAULT_SETTINGS.candidate,
+        provider: {
+          provider: "gemini",
+          apiKey: "test-gemini-key",
+          model: "gemini-2.5-flash",
+        },
+        onPartial: (p) => partials.push(p.bullets.length),
+      });
+
+      expect(partials).toEqual([1, 2]);
+      expect(res.streaming).toBe(false);
+      expect(res.bullets[0].anchor).toBe("Say First");
+      expect(res.bullets[1].body).toContain("Kafka -> Postgres");
+      expect(mockFetch).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("streams OpenAI/Groq SSE chunks progressively via onPartial", async () => {
+    const mockFetch = vi.fn().mockResolvedValue(
+      makeSseResponse([
+        'data: {"choices":[{"delta":{"content":"- **First Triage:** Check pod logs.\\n"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"- **Root Fix:** Rollback revision."}}]}\n\n',
+        "data: [DONE]\n\n",
+      ])
+    );
+    vi.stubGlobal("fetch", mockFetch);
+
+    const partials: string[] = [];
+    try {
+      const res = await generateInterviewCue({
+        question: "Pod CrashLoopBackOff",
+        mode: "DEVOPS",
+        candidate: DEFAULT_SETTINGS.candidate,
+        provider: {
+          provider: "groq",
+          apiKey: "test-groq-key",
+          model: "llama-3.3-70b-versatile",
+        },
+        onPartial: (p) => partials.push(p.rawText),
+      });
+
+      expect(partials.length).toBe(2);
+      expect(res.providerUsed).toBe("groq");
+      expect(res.bullets.length).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

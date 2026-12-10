@@ -1,0 +1,475 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Check,
+  Code2,
+  Copy,
+  Mic,
+  MicOff,
+  Send,
+  Settings,
+  Shield,
+  Sparkles,
+  Zap,
+} from "lucide-react";
+import { generateInterviewCue } from "../core/llmClient";
+import { MODE_LABELS, resolveInterviewMode } from "../core/modeRouter";
+import {
+  consumePendingQuestion,
+  DEFAULT_SETTINGS,
+  loadSettings,
+  saveSettings,
+} from "../core/storage";
+import type {
+  CueResponse,
+  ExtensionSettings,
+  InterviewMode,
+} from "../core/types";
+
+const MODE_OPTIONS: { id: InterviewMode; label: string }[] = [
+  { id: "AUTO", label: "Auto" },
+  { id: "CODING", label: "Coding" },
+  { id: "SYSTEM_DESIGN", label: "Design" },
+  { id: "DEVOPS", label: "DevOps" },
+  { id: "BEHAVIORAL", label: "STAR" },
+];
+
+const QUICK_PROMPTS = [
+  "Design a distributed rate limiter handling 50k QPS",
+  "Two sum with duplicate values — optimize memory",
+  "Kubernetes pod stuck in CrashLoopBackOff after deploy",
+  "Tell me about a time you resolved a critical outage",
+];
+
+interface SpeechRecognitionInstance {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((evt: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: ((evt: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS);
+  const [modeOverride, setModeOverride] = useState<InterviewMode>("AUTO");
+  const [includeCode, setIncludeCode] = useState(false);
+  const [question, setQuestion] = useState("");
+  const [cue, setCue] = useState<CueResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [showQuickSettings, setShowQuickSettings] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+
+  const runCue = useCallback(
+    async (
+      rawQuestion: string,
+      override: InterviewMode = modeOverride,
+      codeFlag: boolean = includeCode,
+      activeSettings: ExtensionSettings = settings
+    ) => {
+      const q = rawQuestion.trim();
+      if (!q) return;
+      setLoading(true);
+      setError(null);
+      try {
+        const resolved = resolveInterviewMode(q, override);
+        const result = await generateInterviewCue({
+          question: q,
+          mode: resolved,
+          candidate: activeSettings.candidate,
+          provider: activeSettings.provider,
+          includeCode: codeFlag,
+        });
+        setCue(result);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to generate cue.");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [includeCode, modeOverride, settings]
+  );
+
+  useEffect(() => {
+    let mounted = true;
+    void (async () => {
+      const loaded = await loadSettings();
+      if (!mounted) return;
+      setSettings(loaded);
+      setModeOverride(loaded.preferredMode);
+
+      const pending = await consumePendingQuestion();
+      if (pending && mounted) {
+        setQuestion(pending);
+        await runCue(pending, loaded.preferredMode, false, loaded);
+      }
+    })();
+
+    const onMessage = (msg: { type?: string; text?: string }) => {
+      if (msg?.type === "COPILOT_QUESTION" && msg.text) {
+        setQuestion(msg.text);
+        void runCue(msg.text);
+      }
+    };
+
+    if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+      chrome.runtime.onMessage.addListener(onMessage);
+    }
+
+    return () => {
+      mounted = false;
+      if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+        chrome.runtime.onMessage.removeListener(onMessage);
+      }
+      recognitionRef.current?.stop();
+    };
+  }, [runCue]);
+
+  const toggleVoice = () => {
+    if (listening) {
+      recognitionRef.current?.stop();
+      setListening(false);
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionInstance;
+      webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
+    };
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setError("Speech recognition unavailable in this browser context. Type or paste question.");
+      return;
+    }
+
+    setError(null);
+    const rec = new SpeechRec();
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.lang = "en-US";
+    rec.onresult = (evt) => {
+      let transcript = "";
+      for (let i = 0; i < evt.results.length; i++) {
+        transcript += evt.results[i][0].transcript + " ";
+      }
+      setQuestion(transcript.trim());
+    };
+    rec.onerror = (evt) => {
+      setError(`Mic: ${evt.error}`);
+      setListening(false);
+    };
+    rec.onend = () => {
+      setListening(false);
+    };
+    recognitionRef.current = rec;
+    rec.start();
+    setListening(true);
+  };
+
+  const handleSaveQuickSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveSettings(settings);
+    setSavedNotice(true);
+    setTimeout(() => setSavedNotice(false), 1800);
+  };
+
+  const openFullOptions = () => {
+    if (typeof chrome !== "undefined" && chrome.runtime?.openOptionsPage) {
+      chrome.runtime.openOptionsPage();
+    } else {
+      setShowQuickSettings((v) => !v);
+    }
+  };
+
+  const copyCode = async () => {
+    if (!cue?.codeBlock) return;
+    await navigator.clipboard.writeText(cue.codeBlock);
+    setCopiedCode(true);
+    setTimeout(() => setCopiedCode(false), 1500);
+  };
+
+  const isLiveKey = settings.provider.provider !== "demo" && Boolean(settings.provider.apiKey.trim());
+
+  return (
+    <div className="hud-shell">
+      {/* Top Status HUD */}
+      <div className="card topbar">
+        <div className="brand">
+          <Shield size={15} color="#38bdf8" />
+          <span>Aegis Copilot</span>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span className={`badge ${isLiveKey ? "live" : "demo"}`}>
+            {isLiveKey ? settings.provider.provider.toUpperCase() : "DEMO"}
+          </span>
+          {cue && (
+            <span className={`badge ${cue.wordCount > 45 ? "warn" : ""}`}>
+              {cue.wordCount}w · {cue.latencyMs}ms
+            </span>
+          )}
+          <button
+            type="button"
+            className="btn"
+            style={{ padding: "4px 7px" }}
+            onClick={() => setShowQuickSettings((v) => !v)}
+            title="Context & API Settings"
+          >
+            <Settings size={13} />
+          </button>
+        </div>
+      </div>
+
+      {/* Inline Settings / Resume Grounding Drawer */}
+      {showQuickSettings && (
+        <form className="card" onSubmit={handleSaveQuickSettings} style={{ display: "grid", gap: 8 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span className="label" style={{ margin: 0 }}>
+              Provider & Resume Grounding
+            </span>
+            <button
+              type="button"
+              onClick={openFullOptions}
+              style={{
+                background: "none",
+                border: "none",
+                color: "#38bdf8",
+                fontSize: 11,
+                cursor: "pointer",
+                padding: 0,
+              }}
+            >
+              Full Page →
+            </button>
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+            <div>
+              <label className="label">Engine</label>
+              <select
+                className="field"
+                value={settings.provider.provider}
+                onChange={(e) =>
+                  setSettings((s) => ({
+                    ...s,
+                    provider: {
+                      ...s.provider,
+                      provider: e.target.value as ExtensionSettings["provider"]["provider"],
+                    },
+                  }))
+                }
+              >
+                <option value="demo">Demo (No Key)</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="openai">OpenAI</option>
+                <option value="groq">Groq (Fast)</option>
+              </select>
+            </div>
+            <div>
+              <label className="label">Model</label>
+              <input
+                className="field"
+                value={settings.provider.model}
+                onChange={(e) =>
+                  setSettings((s) => ({
+                    ...s,
+                    provider: { ...s.provider, model: e.target.value },
+                  }))
+                }
+                placeholder="gemini-2.5-flash"
+              />
+            </div>
+          </div>
+
+          {settings.provider.provider !== "demo" && (
+            <div>
+              <label className="label">API Key (Stored Locally)</label>
+              <input
+                type="password"
+                className="field"
+                value={settings.provider.apiKey}
+                onChange={(e) =>
+                  setSettings((s) => ({
+                    ...s,
+                    provider: { ...s.provider, apiKey: e.target.value },
+                  }))
+                }
+                placeholder="Paste API key..."
+              />
+            </div>
+          )}
+
+          <div>
+            <label className="label">Top 4 Projects & Metrics</label>
+            <textarea
+              className="field"
+              rows={3}
+              value={settings.candidate.topProjects}
+              onChange={(e) =>
+                setSettings((s) => ({
+                  ...s,
+                  candidate: { ...s.candidate, topProjects: e.target.value },
+                }))
+              }
+            />
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontSize: 11, color: "#34d399" }}>
+              {savedNotice ? "Saved to chrome.storage.local" : ""}
+            </span>
+            <button type="submit" className="btn btn-primary">
+              Save Context
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Mode Routing Bar */}
+      <div className="pill-row">
+        {MODE_OPTIONS.map((m) => (
+          <button
+            key={m.id}
+            type="button"
+            className={`pill ${modeOverride === m.id ? "active" : ""}`}
+            onClick={() => setModeOverride(m.id)}
+          >
+            {m.label}
+          </button>
+        ))}
+        <button
+          type="button"
+          className={`pill ${includeCode ? "code-active" : ""}`}
+          onClick={() => setIncludeCode((v) => !v)}
+          title="Include minimal optimal raw code"
+          style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 4 }}
+        >
+          <Code2 size={11} />
+          CODE
+        </button>
+      </div>
+
+      {/* Glanceable Micro-Cue Output Area */}
+      <div className="card" style={{ flex: 1, display: "flex", flexDirection: "column", gap: 10 }}>
+        {error && <div className="error-banner">{error}</div>}
+
+        {loading ? (
+          <div style={{ padding: "28px 0", textAlign: "center", color: "#94a3b8", fontSize: 12 }}>
+            <Zap size={18} color="#38bdf8" style={{ marginBottom: 6 }} />
+            <div>Synthesizing &lt;45w Micro-Cue...</div>
+          </div>
+        ) : cue ? (
+          <>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span className="badge demo">{MODE_LABELS[cue.mode]}</span>
+              <span style={{ fontSize: 10.5, color: "#64748b", fontFamily: "monospace" }}>
+                EYE-LOCK READY
+              </span>
+            </div>
+
+            <div className="cue-list">
+              {cue.bullets.map((b, idx) => {
+                const lower = b.anchor.toLowerCase();
+                const toneClass =
+                  lower.includes("trap") || lower.includes("tradeoff") || lower.includes("triage")
+                    ? "trap"
+                    : lower.includes("metric") || lower.includes("guard") || lower.includes("fix")
+                      ? "metric"
+                      : "";
+                return (
+                  <div key={idx} className={`cue-item ${toneClass}`}>
+                    <span className="cue-anchor">{b.anchor}:</span>
+                    <span className="cue-body">{b.body}</span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {cue.codeBlock && (
+              <div className="code-block">
+                <button
+                  type="button"
+                  onClick={() => void copyCode()}
+                  className="btn"
+                  style={{ position: "absolute", top: 6, right: 6, padding: "3px 6px" }}
+                >
+                  {copiedCode ? <Check size={11} color="#34d399" /> : <Copy size={11} />}
+                </button>
+                {cue.codeBlock}
+              </div>
+            )}
+          </>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#cbd5e1" }}>
+              <Sparkles size={14} color="#e879f9" />
+              <span>Instant Test Triggers (Click to Run):</span>
+            </div>
+            {QUICK_PROMPTS.map((qp) => (
+              <button
+                key={qp}
+                type="button"
+                className="cue-item"
+                style={{ textAlign: "left", cursor: "pointer", fontSize: 12, color: "#cbd5e1" }}
+                onClick={() => {
+                  setQuestion(qp);
+                  void runCue(qp);
+                }}
+              >
+                {qp}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Question Capture Bar */}
+      <form
+        className="card"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void runCue(question);
+        }}
+        style={{ display: "flex", flexDirection: "column", gap: 8 }}
+      >
+        <textarea
+          className="input-box"
+          rows={2}
+          placeholder="Paste question, press Enter, or use Mic..."
+          value={question}
+          onChange={(e) => setQuestion(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              void runCue(question);
+            }
+          }}
+        />
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <button
+            type="button"
+            onClick={toggleVoice}
+            className={`btn ${listening ? "btn-mic-on" : ""}`}
+          >
+            {listening ? <MicOff size={13} /> : <Mic size={13} />}
+            {listening ? "Stop Mic" : "Voice"}
+          </button>
+
+          <button
+            type="submit"
+            disabled={loading || !question.trim()}
+            className="btn btn-primary"
+          >
+            <Send size={13} />
+            Get Cue
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

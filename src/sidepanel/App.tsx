@@ -96,8 +96,15 @@ export default function App() {
     [includeCode, modeOverride, settings]
   );
 
+  const runCueRef = useRef(runCue);
+  useEffect(() => {
+    runCueRef.current = runCue;
+  }, [runCue]);
+
+  // Mount-only initialization: load saved settings, consume pending context-menu question, listen for updates
   useEffect(() => {
     let mounted = true;
+
     void (async () => {
       const loaded = await loadSettings();
       if (!mounted) return;
@@ -107,29 +114,43 @@ export default function App() {
       const pending = await consumePendingQuestion();
       if (pending && mounted) {
         setQuestion(pending);
-        await runCue(pending, loaded.preferredMode, false, loaded);
+        await runCueRef.current(pending, loaded.preferredMode, false, loaded);
       }
     })();
 
     const onMessage = (msg: { type?: string; text?: string }) => {
       if (msg?.type === "COPILOT_QUESTION" && msg.text) {
         setQuestion(msg.text);
-        void runCue(msg.text);
+        void consumePendingQuestion();
+        void runCueRef.current(msg.text);
       }
     };
 
-    if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-      chrome.runtime.onMessage.addListener(onMessage);
+    const onStorageChanged = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string
+    ) => {
+      if (areaName === "local" && changes.aegis_interview_copilot_settings_v1) {
+        void loadSettings().then((updated) => {
+          if (mounted) setSettings(updated);
+        });
+      }
+    };
+
+    if (typeof chrome !== "undefined") {
+      chrome.runtime?.onMessage?.addListener(onMessage);
+      chrome.storage?.onChanged?.addListener(onStorageChanged);
     }
 
     return () => {
       mounted = false;
-      if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-        chrome.runtime.onMessage.removeListener(onMessage);
+      if (typeof chrome !== "undefined") {
+        chrome.runtime?.onMessage?.removeListener(onMessage);
+        chrome.storage?.onChanged?.removeListener(onStorageChanged);
       }
       recognitionRef.current?.stop();
     };
-  }, [runCue]);
+  }, []);
 
   const toggleVoice = () => {
     if (listening) {
@@ -144,7 +165,7 @@ export default function App() {
     };
     const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SpeechRec) {
-      setError("Speech recognition unavailable in this browser context. Type or paste question.");
+      setError("Speech recognition unavailable here. Type or paste question.");
       return;
     }
 
@@ -161,7 +182,11 @@ export default function App() {
       setQuestion(transcript.trim());
     };
     rec.onerror = (evt) => {
-      setError(`Mic: ${evt.error}`);
+      setError(
+        evt.error === "not-allowed"
+          ? "Mic blocked in side panel — click gear -> Full Page to grant mic permission."
+          : `Mic: ${evt.error}`
+      );
       setListening(false);
     };
     rec.onend = () => {
@@ -219,6 +244,7 @@ export default function App() {
             style={{ padding: "4px 7px" }}
             onClick={() => setShowQuickSettings((v) => !v)}
             title="Context & API Settings"
+            aria-label="Toggle Settings"
           >
             <Settings size={13} />
           </button>
@@ -254,15 +280,25 @@ export default function App() {
               <select
                 className="field"
                 value={settings.provider.provider}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextProvider = e.target.value as ExtensionSettings["provider"]["provider"];
+                  const nextModel =
+                    nextProvider === "gemini"
+                      ? "gemini-2.5-flash"
+                      : nextProvider === "openai"
+                        ? "gpt-4o-mini"
+                        : nextProvider === "groq"
+                          ? "llama-3.3-70b-versatile"
+                          : settings.provider.model;
                   setSettings((s) => ({
                     ...s,
                     provider: {
                       ...s.provider,
-                      provider: e.target.value as ExtensionSettings["provider"]["provider"],
+                      provider: nextProvider,
+                      model: nextModel,
                     },
-                  }))
-                }
+                  }));
+                }}
               >
                 <option value="demo">Demo (No Key)</option>
                 <option value="gemini">Google Gemini</option>
@@ -397,6 +433,7 @@ export default function App() {
                   onClick={() => void copyCode()}
                   className="btn"
                   style={{ position: "absolute", top: 6, right: 6, padding: "3px 6px" }}
+                  aria-label="Copy code"
                 >
                   {copiedCode ? <Check size={11} color="#34d399" /> : <Copy size={11} />}
                 </button>

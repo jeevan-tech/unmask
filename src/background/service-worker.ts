@@ -1,6 +1,5 @@
-import { setPendingQuestion } from "../core/storage";
-
 const CONTEXT_MENU_ID = "aegis-send-to-copilot";
+const PENDING_QUESTION_KEY = "aegis_pending_question_v1";
 
 chrome.runtime.onInstalled.addListener(() => {
   if (chrome.sidePanel?.setPanelBehavior) {
@@ -21,7 +20,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const text = info.selectionText.trim();
   if (!text) return;
 
-  await setPendingQuestion(text);
+  await chrome.storage.local.set({ [PENDING_QUESTION_KEY]: text });
 
   if (tab?.id && chrome.sidePanel?.open) {
     try {

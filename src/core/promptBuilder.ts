@@ -99,14 +99,16 @@ export function parseCueResponse(raw: string): {
   for (const line of proseText.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const boldMatch = trimmed.match(/^[-*•]?\s*\*\*(.+?):?\*\*:?\s*(.+)$/);
+    const boldMatch = trimmed.match(
+      /^(?:[-*•]|\d+[.)])?\s*\*\*(.+?):?\*\*:?\s*(.+)$/
+    );
     if (boldMatch) {
       bullets.push({
         anchor: boldMatch[1].replace(/:$/, "").trim(),
         body: boldMatch[2].trim(),
       });
-    } else if (trimmed.startsWith("-") || trimmed.startsWith("•")) {
-      const cleanLine = trimmed.replace(/^[-•]\s*/, "");
+    } else if (/^(?:[-*•]|\d+[.)])\s+/.test(trimmed)) {
+      const cleanLine = trimmed.replace(/^(?:[-*•]|\d+[.)])\s+/, "");
       const colonIdx = cleanLine.indexOf(":");
       if (colonIdx > 0 && colonIdx < 28) {
         bullets.push({
@@ -116,6 +118,13 @@ export function parseCueResponse(raw: string): {
       } else {
         bullets.push({ anchor: "Key Cue", body: cleanLine });
       }
+    }
+  }
+
+  if (bullets.length === 0 && proseText) {
+    for (const line of proseText.split("\n")) {
+      const t = line.trim();
+      if (t) bullets.push({ anchor: "Key Cue", body: t });
     }
   }
 

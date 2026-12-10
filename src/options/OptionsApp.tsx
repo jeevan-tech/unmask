@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, RotateCcw, Shield } from "lucide-react";
+import { CheckCircle2, Mic, RotateCcw, Shield } from "lucide-react";
 import { DEFAULT_SETTINGS, loadSettings, saveSettings } from "../core/storage";
 import type { ExtensionSettings } from "../core/types";
 
 export default function OptionsApp() {
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS);
   const [saved, setSaved] = useState(false);
+  const [micStatus, setMicStatus] = useState<string | null>(null);
 
   useEffect(() => {
     void loadSettings().then(setSettings);
@@ -23,6 +24,20 @@ export default function OptionsApp() {
     await saveSettings(DEFAULT_SETTINGS);
     setSaved(true);
     setTimeout(() => setSaved(false), 2400);
+  };
+
+  const requestMicPermission = async () => {
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMicStatus("Microphone API unavailable in this browser.");
+        return;
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach((t) => t.stop());
+      setMicStatus("Microphone enabled for extension!");
+    } catch (err) {
+      setMicStatus(err instanceof Error ? err.message : "Microphone permission denied.");
+    }
   };
 
   return (
@@ -191,11 +206,18 @@ export default function OptionsApp() {
             />
           </div>
 
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <button type="button" className="btn" onClick={() => void handleReset()}>
-              <RotateCcw size={13} />
-              Reset Defaults
-            </button>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button type="button" className="btn" onClick={() => void handleReset()}>
+                <RotateCcw size={13} />
+                Reset Defaults
+              </button>
+              <button type="button" className="btn" onClick={() => void requestMicPermission()}>
+                <Mic size={13} />
+                Allow Mic
+              </button>
+              {micStatus && <span style={{ fontSize: 11, color: "#38bdf8" }}>{micStatus}</span>}
+            </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
               {saved && (
